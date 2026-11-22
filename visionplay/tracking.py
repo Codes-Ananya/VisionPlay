@@ -36,7 +36,7 @@ class Person:
     hands: tuple[Hand, ...]
     confidence: float = 1
     ident: int = 0
-    body: tuple[Point, ...] = ()
+    body: tuple[Point | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,7 @@ class Tracker:
         self.tracks = {}
         self.next_id = 1
 
-    def update(self, now, observations):
+    def update(self, now, observations, *, smooth_hands=True):
         self.tracks = {
             key: entry for key, entry in self.tracks.items() if now - entry[0] <= self.grace
         }
@@ -91,7 +91,7 @@ class Tracker:
             if key is None:
                 key = self.next_id
                 self.next_id += 1
-            else:
+            elif smooth_hands:
                 _, old = self.tracks[key]
                 previous = {hand.side: hand for hand in old.hands}
                 hands = []

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,7 @@ from visionplay.games import GAMES, Item, Round
 from visionplay.gestures import Action, Navigation
 from visionplay.simulation import Script, person
 from visionplay.storage import Store
-from visionplay.tracking import Tracker
+from visionplay.tracking import Snapshot, Tracker
 
 
 class Driver:
@@ -42,8 +43,12 @@ class Driver:
         p2 = {"x": .73, "index": [.73, .20]}
         self.hold(.85, p1, *([p2] if duo else []))
         assert self.console.scene == "game"
-        self.hold(3.2, {"x": .35}, *([{"x": .73}] if duo else []))
-        assert self.console.round.items
+        p1 = {"x": .35}
+        runner = self.console.round.runner
+        if runner is not None:
+            p1["index"] = [.35, .51]
+        self.hold(3.25 if runner is not None else 3.2, p1, *([{"x": .73}] if duo else []))
+        assert self.console.round.items or self.console.round.runner.obstacles
 
     def session(self):
         c = self.console
@@ -61,15 +66,12 @@ class Driver:
         assert c.store.best("balloon") == [("Guest", 10)]
         self.click("home")
         self.click("prev")
-        assert c.game.key == "reaction"
-        self.click("duo")
-        self.lobby(duo=True)
-        first, second = c.round.items
-        self.hold(.2, {"x": .35, "index": first.point}, {"x": .73, "index": first.point})
-        assert c.round.scores[first.owner] > 0 and c.round.scores[second.owner] == 0
-        self.hold(1.6, {"x": .35}, {"x": .73})
+        assert c.game.key == "runner"
+        self.click("solo")
+        self.lobby()
+        self.hold(3, {"x": .35})
         assert c.scene == "results"
-        assert c.round.winners == (first.owner,)
+        assert c.store.best("runner")[0][1] > 0
         self.click("home")
         assert c.scene == "home" and c.round is None
         return c
@@ -188,13 +190,43 @@ def test_balloon_tie_and_alternating_goalkeeper():
     assert goal.done and goal.winners == (1, 2)
 
 
-@pytest.mark.parametrize("game_index,name", [(1, "BODY"), (2, "HEAD"), (3, "CAST")])
-def test_other_game_mechanics(game_index, name):
-    game = Round(GAMES[game_index], (1,), 10, 1, 1)
-    game.countdown, game.next_spawn = 0, 20
-    game.items = [Item(.5, .70 if game_index == 2 else .53, 0)]
-    game.update(.05, [Action(name, 1, (.5, .53))], {1})
-    assert game.scores[1] == 10 if game_index != 2 else game.lives == 2
+@pytest.mark.parametrize(("target", "label"), [
+    ((.25, .28), "Hand save!"),
+    ((.45, .40), "Head save!"),
+    ((.57, .54), "Torso save!"),
+    ((.68, .60), "Forearm save!"),
+    ((.64, .80), "Leg save!"),
+    ((.80, .54), None),
+])
+def test_goalkeeper_deflects_and_labels_contact(target, label):
+    console = Console(Store(":memory:"))
+    console.index = 1
+    keeper = replace(person(x=.5, y=.64, index=(.25, .21)), ident=1)
+    body = [None] * 33
+    body[3] = (.45, .42)
+    body[12], body[14], body[16] = (.57, .54), (.68, .60), (.72, .69)
+    body[24], body[26], body[28] = (.57, .69), (.62, .77), (.66, .89)
+    keeper = replace(keeper, body=tuple(body))
+    console.start_round([1])
+    round_ = console.round
+    round_.countdown, round_.next_spawn = 0, 20
+    ball = Item(*target, born=0, velocity=.43)
+    round_.items = [ball]
+
+    console.update(Snapshot(.05, (keeper,)), .05)
+
+    score = 10 if label else 0
+    assert round_.scores == {1: score}
+    assert [effect[2] for effect in round_.effects] == ([label] if label else [])
+    assert round_.items == [ball]
+    contact = ball.point
+    console.update(Snapshot(.10, (keeper,)), .05)
+    assert round_.scores == {1: score}
+    if score:
+        assert ball.deflected and ball.y < contact[1] and ball.x != contact[0]
+        for frame in range(3, 50):
+            console.update(Snapshot(frame * .05, (keeper,)), .05)
+        assert round_.items == []
 
 
 def test_store_persists_and_validates_configuration(tmp_path):
@@ -211,23 +243,64 @@ def test_store_persists_and_validates_configuration(tmp_path):
     assert Console(b).difficulty == 1
 
 
-def test_duck_avoids_a_lane_obstacle():
-    game = Round(GAMES[2], (1,), 10, 1, 1)
-    game.update(.05, [Action("HEAD", 1, (.5, .24))], {1})
-    game.countdown, game.next_spawn = 0, 20
-    game.items = [Item(.5, .70, 0)]
-    game.update(.05, [Action("HEAD", 1, (.5, .38))], {1})
-    assert game.lives == 3 and game.scores[1] == 10
-
-
-def test_guarded_tracking_loss_during_match():
+def test_round_resumes_after_tracking_loss():
     driver = Driver()
     driver.click("home")
     driver.click("solo")
     driver.lobby()
-    before = driver.console.round.elapsed
+    round_ = driver.console.round
+    player = round_.participants[0]
+    round_.scores[player] = 10
+    before = round_.elapsed
     driver.hold(4.25)
-    assert driver.console.scene == "pause"
-    assert driver.console.round.elapsed == before
-    driver.click("retry")
-    assert driver.console.scene == "lobby"
+    assert driver.console.scene == "game"
+    assert round_.elapsed == before
+    driver.hold(.05, {"x": .55})
+    assert driver.console.round_tracks[player] != player
+    assert driver.console.round is round_
+    assert round_.elapsed > before
+    assert round_.scores == {player: 10}
+
+
+def test_round_recovers_both_players_in_spatial_order():
+    driver = Driver()
+    driver.click("home")
+    driver.click("duo")
+    driver.lobby(duo=True)
+    console = driver.console
+    first, second = console.round.participants
+    driver.hold(2)
+    driver.hold(.20, {"x": .73, "index": [1, 1]}, {"x": .35, "index": [0, 1]})
+    assert [p.ident for p in console.snapshot.players] == [first, second]
+    assert [p.center[0] for p in console.snapshot.players] == [.35, .73]
+
+
+def test_solo_joins_foreground_and_ignores_background_gestures():
+    console = Console(Store(":memory:"))
+    console.dispatch("solo")
+    background = replace(person(x=.75, index=(.75, .20), second=(.80, .20)),
+                         ident=1, shoulders=((.71, .45), (.79, .45)))
+    foreground = replace(person(x=.35), ident=2)
+    raised = replace(foreground, hands=person(index=(.35, .20), second=(.28, .20)).hands)
+
+    def update(now, *players):
+        console.update(Snapshot(now, players), .05)
+
+    update(0, background, foreground)
+    update(.8, background, foreground)
+    assert console.scene == "lobby"
+
+    update(.9, background, raised)
+    update(1.65, background, raised)
+    assert console.round.participants == (2,)
+    update(1.7, background, raised)
+    update(2.8, background, raised)
+    assert console.scene == "game"
+
+    update(2.9, background, foreground)
+    update(4, background, foreground)
+    countdown = console.round.countdown
+    update(6, background)
+    assert console.round.countdown == countdown
+    update(6.1, background, replace(foreground, ident=3))
+    assert console.round.countdown < countdown

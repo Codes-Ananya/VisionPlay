@@ -1,6 +1,9 @@
+from types import SimpleNamespace
+
 import pytest
 
-from visionplay.camera import fit_frame
+from visionplay.camera import fit_frame, observations
+from visionplay.tracking import Tracker
 
 
 def test_camera_framing_preserves_edges_and_aspect_ratio():
@@ -18,3 +21,22 @@ def test_camera_framing_preserves_edges_and_aspect_ratio():
     assert fitted[-1, 480, 0] == 220
     assert (fitted[:, :120] == (20, 15, 12)).all()
     assert (fitted[:, 840:] == (20, 15, 12)).all()
+
+
+@pytest.mark.parametrize("hand_positions", [(), (.3, .7)])
+def test_waist_up_pose_is_tracked_before_hands_are_detected(hand_positions):
+    landmarks = [SimpleNamespace(x=.5, y=1.5, visibility=0) for _ in range(33)]
+    landmarks[0] = SimpleNamespace(x=.5, y=.25, visibility=.90)
+    landmarks[11] = SimpleNamespace(x=.41, y=.45, visibility=.48)
+    landmarks[12] = SimpleNamespace(x=.59, y=.45, visibility=.50)
+    landmarks[15] = SimpleNamespace(x=.3, y=.60, visibility=.49)
+    landmarks[16] = SimpleNamespace(x=.7, y=.60, visibility=.49)
+    poses = SimpleNamespace(pose_landmarks=[landmarks])
+    hands = SimpleNamespace(hand_landmarks=[
+        [SimpleNamespace(x=x, y=.60) for _ in range(21)] for x in hand_positions
+    ])
+
+    player, = Tracker().update(0, observations(poses, hands)).players
+
+    assert player.center == pytest.approx((.5, .658))
+    assert len(player.hands) == len(hand_positions)

@@ -1,11 +1,12 @@
 """The console state machine is shared by live play and the replay harness."""
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import dist
 from uuid import uuid4
 
 from .calibration import AutoCalibration
 from .games import GAMES, Round
-from .gestures import InputContext
+from .gestures import Action, InputContext, runner_hand_guide
 
 
 @dataclass(frozen=True)
@@ -18,7 +19,7 @@ class Control:
 
 CALIBRATION = [
     ("Camera", "Place the camera near the middle of the TV and check the preview."),
-    ("Framing", "Stand where your head, torso, and both hands fit in the preview."),
+    ("Framing", "Keep your head, torso, and both hands in view. Waist-up is fine."),
     ("Hand visibility", "Raise one hand and check that the cursor follows your index finger."),
     ("Pointing", "Point to the upper-left and then the lower-right of your comfortable reach."),
     ("Selection", "Point at a control, pinch until the ring fills, then release."),
@@ -26,6 +27,10 @@ CALIBRATION = [
     ("Browsing", "Pinch and drag sideways or use the arrow controls."),
     ("Finish", "Save your calibration and return home."),
 ]
+
+
+def shoulder_span(player):
+    return dist(*player.shoulders)
 
 
 class Console:
@@ -50,7 +55,6 @@ class Console:
         self.corners = []
         self.auto_calibration = None
         self.events = []
-        self.lost_since = None
         self.load_preferences()
 
     def load_preferences(self):
@@ -80,7 +84,6 @@ class Console:
         self.context.switch("gameplay" if scene == "game" else "navigation")
         self.hover, self.cursor = None, None
         self.capture_corner = False
-        self.lost_since = None
         self.message = ""
         if scene == "lobby":
             self.lobby_ready.clear()
@@ -243,8 +246,44 @@ class Console:
         self.round = Round(self.game, joined[:self.count],
                            self.duration_override or self.duration,
                            self.difficulty, self.seed)
+        self.round_tracks = {player: player for player in self.round.participants}
+        self.round_centers = {}
+        self.bystanders = set()
+        if self.snapshot is not None:
+            self.round_centers = {p.ident: p.center for p in self.snapshot.players
+                                  if p.ident in self.round_tracks}
         self.session = uuid4().hex
         self.go("game")
+
+    def track_round_players(self, snap):
+        """Keep round player IDs stable when the camera assigns a new track ID."""
+        people = {p.ident: p for p in snap.players}
+        available = people.keys() - self.round_tracks.values()
+        if self.count == 1:
+            if self.round_tracks.values() & people.keys():
+                self.bystanders.update(available)
+            available -= self.bystanders
+            foreground = max(available, key=lambda track: shoulder_span(people[track]),
+                             default=None)
+            available.intersection_update((foreground,))
+        candidates = sorted(
+            (dist(center, people[track].center), player, track)
+            for player, center in self.round_centers.items()
+            if self.round_tracks[player] not in people
+            for track in available
+        )
+        for _, player, track in candidates:
+            if self.round_tracks[player] in people or track not in available:
+                continue
+            self.round_tracks[player] = track
+            available.remove(track)
+            self.context.gameplay.reset()
+        players = []
+        for player, track in self.round_tracks.items():
+            if track in people:
+                self.round_centers[player] = people[track].center
+                players.append(replace(people[track], ident=player))
+        return replace(snap, players=tuple(players))
 
     def update(self, snap, dt):
         self.snapshot = snap
@@ -258,20 +297,23 @@ class Console:
             self.auto_calibration.update(snap)
             return
         if self.scene == "game":
+            snap = self.snapshot = self.track_round_players(snap)
             visible = {p.ident for p in snap.players}
             if not set(self.round.active).issubset(visible):
-                if self.lost_since is None:
-                    self.lost_since = snap.time
-                elif snap.time - self.lost_since > 4:
-                    self.go("pause")
-                    self.message = "Tracking lost. Restart to join again."
-                    return
-            else:
-                self.lost_since = None
+                self.context.gameplay.reset()
+                return
             actions = self.context.gameplay.update(snap, self.round.active, self.game.actions)
             if any(a.name == "PAUSE" for a in actions):
                 self.go("pause")
                 return
+            runner = self.round.runner
+            if runner is not None and self.round.countdown == 0:
+                player = next(p for p in snap.players if p.ident in self.round.active)
+                runner.hand_guide = runner_hand_guide(player, runner.hand_guide)
+                if runner.hand_guide is None:
+                    return
+                if runner.hand_guide.command:
+                    actions.append(Action(runner.hand_guide.command, player.ident))
             self.round.update(dt, actions, visible)
             if self.round.done:
                 self.go("results")
@@ -279,7 +321,11 @@ class Console:
             return
         if self.scene == "lobby":
             ready = {}
-            for p in snap.players:
+            players = snap.players
+            if self.count == 1 and players:
+                players = (max(players, key=shoulder_span),)
+                snap = replace(snap, players=players)
+            for p in players:
                 if any(h.index[1] < p.head[1] - .025 for h in p.hands):
                     ready[p.ident] = self.lobby_ready.get(p.ident, snap.time)
             self.lobby_ready = ready

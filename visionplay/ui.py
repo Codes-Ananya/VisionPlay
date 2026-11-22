@@ -1,7 +1,7 @@
 """Resolution-independent Pygame television interface."""
 from array import array
 from functools import lru_cache
-from math import pi, sin
+from math import cos, pi, sin
 from textwrap import wrap
 
 import pygame as pg
@@ -15,6 +15,53 @@ DARK = (11, 17, 28)
 PANEL = (23, 34, 50)
 EDGE = (55, 72, 93)
 MINT = (122, 236, 198)
+
+
+@lru_cache(maxsize=8)
+def football_sprite(size):
+    radius = size * 3
+    sprite = pg.Surface((radius * 2, radius * 2), pg.SRCALPHA)
+    center = (radius, radius)
+
+    def vertex(angle, distance):
+        return (round(radius * (1 + cos(angle) * distance)),
+                round(radius * (1 + sin(angle) * distance)))
+
+    panel = (28, 34, 44)
+    pg.draw.circle(sprite, INK, center, radius)
+    angles = [-pi / 2 + i * 2 * pi / 5 for i in range(5)]
+    for angle in angles:
+        pg.draw.line(sprite, (132, 144, 158), vertex(angle, .39), vertex(angle, .77), 4)
+        edge_panel = [vertex(angle, .72), vertex(angle - .24, .84)]
+        edge_panel.extend(vertex(angle + offset, .99) for offset in (-.29, -.15, 0, .15, .29))
+        edge_panel.append(vertex(angle + .24, .84))
+        pg.draw.polygon(sprite, panel, edge_panel)
+    pg.draw.polygon(sprite, panel, [vertex(angle, .39) for angle in angles])
+    pg.draw.circle(sprite, panel, center, radius, 5)
+    return pg.transform.smoothscale(sprite, (size * 2, size * 2))
+
+
+@lru_cache(maxsize=1)
+def runner_sky():
+    sky = pg.Surface((W, H))
+    night, horizon = (28, 34, 64), (185, 109, 123)
+    for y in range(H):
+        mix = min(1, max(0, (y - 100) / 460)) ** 1.4
+        color = tuple(round(a + (b - a) * mix) for a, b in zip(night, horizon))
+        pg.draw.line(sky, color, (0, y), (W, y))
+    glow = pg.Surface((W, H), pg.SRCALPHA)
+    for radius in range(172, 76, -2):
+        alpha = round(55 * ((172 - radius) / 96) ** 2)
+        pg.draw.circle(glow, (255, 180, 130, alpha), (967, 299), radius)
+    sky.blit(glow, (0, 0))
+    pg.draw.circle(sky, (255, 202, 146), (967, 299), 72)
+    for x, y, length in ((82, 278, 121), (320, 224, 146), (552, 322, 129),
+                         (742, 199, 96), (1012, 340, 142), (900, 371, 150)):
+        pg.draw.line(sky, (174, 119, 140), (x, y), (x + length, y), 2)
+        pg.draw.line(sky, (174, 119, 140), (x + 24, y + 9), (x + length - 12, y + 9))
+    for x, y in ((144, 186), (248, 151), (538, 164), (681, 237), (865, 160), (1122, 207)):
+        pg.draw.circle(sky, (227, 192, 176), (x, y), 2)
+    return sky
 
 
 class View:
@@ -87,23 +134,20 @@ class View:
             pg.draw.ellipse(self.canvas, INK, (x - size * .54, y - size * .63,
                                               size * .34, size * .49))
         elif key == "goal":
-            pg.draw.circle(self.canvas, INK, point, size)
-            pg.draw.circle(self.canvas, DARK, point, size * .43)
-            pg.draw.circle(self.canvas, color, point, size, 4)
-        elif key == "dodge":
-            pg.draw.polygon(self.canvas, color, [(x, y - size), (x + size, y + size),
-                                                 (x - size, y + size)])
-        elif key == "magic":
-            pg.draw.polygon(self.canvas, color, [(x, y - size), (x + size // 2, y),
-                                                 (x, y + size), (x - size // 2, y)])
-            pg.draw.line(self.canvas, INK, (x, y - size // 2), (x, y + size // 2), 2)
+            ball = football_sprite(size)
+            self.canvas.blit(ball, ball.get_rect(center=point))
+        elif key == "runner":
+            self.draw_runner_character(x, y + size // 2, size, 2 * size)
         else:
             for factor, tone in ((1, color), (.67, DARK), (.32, INK)):
                 pg.draw.circle(self.canvas, tone, point, size * factor)
 
     def draw(self, c, frame, status, fps, simulation, desktop_focus=None, desktop_play=False):
         scene = c.scene
-        full_preview = scene in {"game", "pause", "calibration", "playground", "lobby", "welcome"}
+        runner_active = scene == "game" and c.round.runner is not None
+        full_preview = not runner_active and scene in {
+            "game", "pause", "calibration", "playground", "lobby", "welcome",
+        }
         preview_size = {
             "home": (250, 141), "auto_calibration": (640, 360),
         }.get(scene, (W, H) if full_preview else None)
@@ -138,7 +182,7 @@ class View:
         if scene == "auto_calibration":
             self.draw_auto_calibration(c.auto_calibration, simulation)
         elif scene == "game":
-            self.draw_game(c)
+            self.draw_game(c, camera_input=not simulation and not desktop_play)
         elif scene == "welcome":
             self.text("Motion arcade", W // 2, 210, 68, center=True, bold=True)
             self.text("Pinch and release, click, or press Enter to select.",
@@ -193,11 +237,15 @@ class View:
             elif progress:
                 x, y = point
                 pg.draw.arc(self.canvas, INK, (x - 20, y - 20, 40, 40), 0, progress * 2 * pi, 4)
-        if simulation:
+        if runner_active:
+            hint = ("Space to jump · Hold Down to crouch · P to pause" if simulation or desktop_play
+                    else "Raise your hand to jump · Return to your middle line · Lower it to crouch")
+            self.text(hint, W // 2, 691, 16, INK, True)
+        elif simulation:
             self.text("SIMULATION  ·  mouse moves / hold click to pinch  ·  2 joins player two",
                       W // 2, 691, 14, MUTED, True)
         elif desktop_play and scene == "game":
-            self.text("Mouse to move · Hold click to pinch · Down to duck · P to pause",
+            self.text("Move the mouse to reach · P to pause",
                       W // 2, 691, 14, MUTED, True)
         elif scene == "lobby" and c.count == 1:
             self.text("Press Space to join with mouse and keyboard", W // 2, 609, 19, MUTED, True)
@@ -260,7 +308,7 @@ class View:
             lines = [f"Raise one hand above your head to join · {c.count} player(s)",
                      f"{len(c.lobby_ready)} raising a hand", c.game.description]
         elif c.scene == "pause":
-            lines = ["Resume when your play area is clear."]
+            lines = ["Select Resume to continue the round."]
         elif c.scene == "keyboard":
             lines = [c.nickname or "Choose up to 12 characters"]
         elif c.scene == "help":
@@ -292,13 +340,6 @@ class View:
                 line = f"Player {i}  ·  {score} points"
                 if i == 1 and personal_best is not None:
                     line += f"  ·  Best {personal_best}"
-                if r.game.key == "reaction":
-                    hits = r.hits[p]
-                    attempts = hits + r.missed[p]
-                    if attempts:
-                        line += f"  ·  {hits / attempts:.0%} accuracy"
-                    if hits:
-                        line += f"  ·  {r.reaction[p] / hits:.2f} s average"
                 lines.append(line)
         elif c.scene == "scores":
             lines = [c.game.title] + [f"{name}     {score}" for name, score in c.store.best(c.game.key)]
@@ -315,15 +356,15 @@ class View:
                 206 + i * (36 if c.scene == "scores" else 49))
             self.text(line, W // 2, y, 23, INK, True)
 
-    def draw_game(self, c):
+    def draw_game(self, c, *, camera_input=True):
         r = c.round
+        if r.runner is not None:
+            self.draw_runner(c, camera_input)
+            return
         self.text(c.game.title, 40, 89, 29, bold=True)
         self.text(f"{max(0, r.duration - r.elapsed):04.1f} s", W // 2, 86, 36, MINT, True)
-        if r.game.key == "dodge":
-            self.text(f"Lives  {r.lives}", 1020, 91, 23)
-            pg.draw.line(self.canvas, MUTED, (180, int(.69 * H)), (1100, int(.69 * H)), 2)
         if r.game.key == "goal":
-            pg.draw.rect(self.canvas, c.game.color, (245, 267, 790, 420), 4, border_radius=12)
+            self.rect((.135, .47, .73, .49), c.game.color, radius=12, border=3)
         for i, (p, score) in enumerate(r.scores.items()):
             self.text(f"P{i + 1}   {score}", 43 + i * 130, 133, 24,
                       MINT if i == 0 else (248, 207, 136), bold=True)
@@ -331,11 +372,16 @@ class View:
             color = (MINT if item.owner == r.participants[0] else (248, 207, 136)
                      ) if item.owner and len(r.participants) == 2 else c.game.color
             self.shape(c.game.key, self.point(item.point), color, 34)
-        for shot in r.shots:
-            pg.draw.circle(self.canvas, MINT, self.point(shot.point), 14)
-        for point, born in r.effects if c.quality != "Low" else r.effects[-3:]:
+        effects = r.effects if c.quality != "Low" or r.game.key == "goal" else r.effects[-3:]
+        for point, born, label in effects:
             x, y = self.point(point)
-            size = 12 + int((r.elapsed - born) * 105)
+            age = r.elapsed - born
+            if label:
+                if age <= .35:
+                    pg.draw.circle(self.canvas, c.game.color, (x, y), 12 + int(age * 105), 3)
+                self.draw_save_bubble(label, x, y, age, c.game.color)
+                continue
+            size = 12 + int(age * 105)
             pg.draw.circle(self.canvas, c.game.color, (x, y), size, 3)
             if c.quality != "Low":
                 for i in range(6):
@@ -356,9 +402,175 @@ class View:
                     pg.draw.circle(self.canvas, color, self.point(hand.index), 13, 4)
         message = ""
         if not set(r.active).issubset(visible):
-            message = "Tracking paused · step back into view"
+            message = "Show your upper body to resume"
         elif r.countdown > 0:
             message = f"Player {r.turn + 1} · {int(r.countdown + .99)}" if c.game.key == "goal" else (
                 str(int(r.countdown + .99)))
         if message:
             self.text(message, W // 2, 281, 48, center=True, bold=True)
+
+    def draw_runner_character(self, x, bottom, height, width, stride=0):
+        top = bottom - height
+        color, shade, cream = (241, 149, 79), (178, 82, 60), (255, 220, 170)
+        for side in (-1, 1):
+            foot_x = x + width * (.25 + stride) * side
+            pg.draw.line(self.canvas, shade if side < 0 else color,
+                         (x + width * .21 * side, bottom - height * .36),
+                         (foot_x, bottom - 4), max(3, round(width * .10)))
+            pg.draw.line(self.canvas, DARK, (foot_x, bottom - 4),
+                         (foot_x + width * .12, bottom - 4), max(2, round(width * .07)))
+        pg.draw.polygon(self.canvas, color, (
+            (x - width * .25, top + height * .58),
+            (x - width * .57, top + height * .51),
+            (x - width * .77, top + height * .29),
+            (x - width * .71, top + height * .64),
+            (x - width * .45, top + height * .73),
+        ))
+        pg.draw.polygon(self.canvas, cream, (
+            (x - width * .77, top + height * .29), (x - width * .58, top + height * .50),
+            (x - width * .60, top + height * .60), (x - width * .71, top + height * .64),
+        ))
+        pg.draw.ellipse(self.canvas, shade, (x - width * .42, top + height * .44,
+                                             width * .79, height * .36))
+        pg.draw.ellipse(self.canvas, color, (x - width * .42, top + height * .39,
+                                             width * .76, height * .32))
+        pg.draw.polygon(self.canvas, shade, (
+            (x + width * .03, top + height * .34), (x, top + height * .03),
+            (x + width * .21, top + height * .26),
+        ))
+        pg.draw.polygon(self.canvas, color, (
+            (x + width * .04, top + height * .52), (x + width * .05, top + height * .27),
+            (x + width * .21, top + height * .24), (x + width * .35, top),
+            (x + width * .42, top + height * .29), (x + width * .61, top + height * .44),
+            (x + width * .31, top + height * .60),
+        ))
+        pg.draw.polygon(self.canvas, cream, (
+            (x + width * .15, top + height * .38), (x + width * .61, top + height * .44),
+            (x + width * .31, top + height * .60),
+        ))
+        pg.draw.line(self.canvas, (101, 224, 205), (x + width * .05, top + height * .49),
+                     (x + width * .31, top + height * .64), max(3, round(width * .085)))
+        pg.draw.circle(self.canvas, DARK, (x + width * .36, top + height * .34), 3)
+        pg.draw.circle(self.canvas, DARK, (x + width * .58, top + height * .44), 2)
+
+    def draw_runner(self, c, camera_input):
+        r = c.round
+        runner = r.runner
+        ground = round(runner.GROUND * H)
+        self.canvas.blit(runner_sky(), (0, 75), (0, 75, W, H - 75))
+        for color, rim, offset, base, period in (
+            ((96, 71, 107), (146, 100, 125), runner.distance * 105, ground - 135, 184),
+            ((139, 79, 99), (185, 115, 125), runner.distance * 230, ground - 64, 118),
+        ):
+            ridge = [(x, base + round(33 * sin((x + offset) / period)
+                                      + 11 * sin((x + offset) / (period * .41))))
+                     for x in range(0, W + 1, 16)]
+            pg.draw.polygon(self.canvas, color, ridge + [(W, ground), (0, ground)])
+            pg.draw.lines(self.canvas, rim, False, ridge, 2)
+        pg.draw.rect(self.canvas, (35, 34, 55), (0, ground, W, H - ground))
+        pg.draw.rect(self.canvas, (73, 53, 76), (0, ground, W, 42))
+        pg.draw.line(self.canvas, (244, 170, 113), (0, ground), (W, ground), 3)
+        for x in range(-80, W, 80):
+            x = x - round(runner.distance * W) % 80
+            pg.draw.line(self.canvas, (142, 91, 106), (x, ground + 17), (x + 19, ground + 17), 2)
+            pg.draw.line(self.canvas, (107, 75, 100), (x + 31, ground + 33),
+                         (x + 41, ground + 33), 2)
+
+        for obstacle in runner.obstacles:
+            left, right, low, high = obstacle.bounds
+            x = round(obstacle.x * W)
+            top, bottom = ground - round(high * H), ground - round(low * H)
+            if obstacle.kind == "cactus":
+                green, light, shade = (79, 168, 137), (153, 220, 161), (48, 109, 109)
+                pg.draw.ellipse(self.canvas, (60, 43, 67), (x - 27, bottom + 3, 54, 9))
+                pg.draw.rect(self.canvas, green, (x - 8, top, 16, bottom - top), border_radius=8)
+                pg.draw.line(self.canvas, light, (x - 3, top + 8), (x - 3, bottom - 4), 2)
+                pg.draw.line(self.canvas, shade, (x + 4, top + 8), (x + 4, bottom - 4), 3)
+                for side, lift in ((-1, 24), (1, 36)):
+                    arm = x + side * (right - left) * W * .37
+                    pg.draw.lines(self.canvas, green, False,
+                                  [(x, bottom - lift), (arm, bottom - lift),
+                                   (arm, bottom - lift - 16)], 10)
+                    pg.draw.circle(self.canvas, green, (arm, bottom - lift - 16), 5)
+                    pg.draw.line(self.canvas, light, (arm - 2, bottom - lift - 17),
+                                 (arm - 2, bottom - lift - 4), 2)
+                for side, offset in ((-1, 19), (1, 28), (-1, 50), (1, 58)):
+                    pg.draw.line(self.canvas, light, (x + side * 7, top + offset),
+                                 (x + side * 11, top + offset - 3))
+            else:
+                center = (top + bottom) // 2
+                wing = round(16 * sin(r.elapsed * 18))
+                pg.draw.polygon(self.canvas, (113, 102, 172), (
+                    (x - 13, center + 5), (x - 21, top - wing // 2), (x - 3, top + 7),
+                    (x + 16, center + 9),
+                ))
+                pg.draw.polygon(self.canvas, (210, 179, 235), (
+                    (x - 16, center + 4), (x + 43, top + wing), (x + 36, center + wing // 3),
+                    (x + 22, center + 7), (x + 7, bottom - 5), (x - 5, center + 11),
+                ))
+                pg.draw.line(self.canvas, (250, 211, 234), (x + 43, top + wing),
+                             (x - 15, center + 5), 2)
+                pg.draw.ellipse(self.canvas, (155, 135, 204), (x - 28, center - 2, 46, 20))
+                pg.draw.polygon(self.canvas, (254, 197, 135), (
+                    (x - 24, center + 2), (x - 46, center + 12), (x - 24, center + 11),
+                ))
+                pg.draw.circle(self.canvas, DARK, (x - 22, center + 5), 2)
+        self.draw_runner_character(
+            round(runner.X * W), ground - round(runner.height * H),
+            round(runner.body_height * H), round(runner.HALF_WIDTH * W * 2),
+            .13 * sin(runner.distance * 78) if not runner.height and not runner.crouching else 0,
+        )
+        self.text(c.game.title, 40, 89, 31, bold=True)
+        self.text(f"{r.scores[r.active[0]]} points", W // 2, 89, 29, MINT, True, True)
+        self.text(f"{runner.speed / runner.speed_at(0):.1f}× speed", 1060, 91, 25, bold=True)
+        visible = any(p.ident in r.active for p in c.snapshot.players)
+        if camera_input:
+            self.draw_runner_guide(runner.hand_guide, visible)
+        if not visible:
+            self.text("Show your upper body to resume", W // 2, 260, 42, center=True, bold=True)
+        elif r.countdown > 0:
+            self.text(str(int(r.countdown + .99)), W // 2, 225, 68, center=True, bold=True)
+            if camera_input:
+                self.text("Hold one hand at a comfortable middle height", W // 2, 317, 24,
+                          center=True)
+        elif runner.hand_guide is None:
+            self.text("Show one hand to set your middle line", W // 2, 260, 32,
+                      center=True, bold=True)
+
+    def draw_runner_guide(self, guide, visible):
+        panel = pg.Rect(40, 143, 191, 164)
+        pg.draw.rect(self.canvas, DARK, panel, border_radius=12)
+        pg.draw.rect(self.canvas, EDGE, panel, width=1, border_radius=12)
+        self.text("Hand height", 54, 151, 17, bold=True)
+        for y, label in ((191, "Jump"), (224, "Middle"), (257, "Crouch")):
+            color = MINT if label == "Middle" else EDGE
+            pg.draw.line(self.canvas, color, (126, y), (217, y), 2)
+            self.text(label, 54, y - 9, 15, MINT if label == "Middle" else MUTED)
+        self.text("L", 151, 283, 13, MUTED, True)
+        self.text("R", 193, 283, 13, MUTED, True)
+        if guide is None or not visible or not guide.hands:
+            self.text("Show a hand", 171, 209, 15, INK, True)
+            return
+        for side, height in guide.hands:
+            x = 151 if side == "left" else 193
+            span = guide.neutral - guide.raised if height < guide.neutral else (
+                guide.lowered - guide.neutral)
+            scale = 33 / max(.001, span)
+            y = max(178, min(273, round(224 + (height - guide.neutral) * scale)))
+            active = side == guide.control_side
+            pg.draw.circle(self.canvas, DARK, (x, y), 10)
+            pg.draw.circle(self.canvas, MINT if active else MUTED, (x, y), 7, 0 if active else 2)
+
+    def draw_save_bubble(self, label, x, y, age, color):
+        text = self.text_image(label, 24, INK, True)
+        bubble = text.get_rect().inflate(28, 14)
+        bubble.midbottom = x, max(125, y - 22 - round(age * 50))
+        bubble.clamp_ip(pg.Rect(12, 82, W - 24, H - 94))
+        tip_x = max(bubble.left + 14, min(x, bubble.right - 14))
+        pg.draw.polygon(self.canvas, color, (
+            (tip_x - 8, bubble.bottom - 2), (tip_x + 8, bubble.bottom - 2),
+            (tip_x, bubble.bottom + 9),
+        ))
+        pg.draw.rect(self.canvas, DARK, bubble, border_radius=12)
+        pg.draw.rect(self.canvas, color, bubble, width=2, border_radius=12)
+        self.canvas.blit(text, text.get_rect(center=bubble.center))

@@ -144,7 +144,8 @@ def main():
     scaled = None
     try:
         while running and console.scene != "quit":
-            dt = min(clock.tick(30) / 1000, .12)
+            runner_active = console.scene == "game" and console.game.key == "runner"
+            dt = min(clock.tick(60 if runner_active else 30) / 1000, .12)
             now = monotonic()
             if args.max_seconds is not None and now - started >= args.max_seconds:
                 break
@@ -195,14 +196,15 @@ def main():
                     console.context.navigation.reset()
                     console.context.gameplay.reset()
                 camera_settings = settings
+                camera.runner_mode = runner_active and not desktop_play
                 frame = camera.latest
                 status = camera.status
                 if frame is not None and now - frame[0] <= .4:
                     if not desktop_play and last_stamp != frame[0]:
-                        snap = tracker.update(frame[0], frame[2])
+                        snap = tracker.update(frame[0], frame[2], smooth_hands=not runner_active)
                         last_stamp = frame[0]
                     latency = round(max(0, now - frame[0]) * 20) * 50
-                    status += f" · {latency} ms · {settings[0]}"
+                    status += f" · {latency} ms · {'Fast input' if camera.runner_mode else settings[0]}"
                     if console.adaptive and settings[0] != "Low" and frame[3] > .075:
                         slow_since = now if slow_since is None else slow_since
                         if now - slow_since > 5 and console.scene != "game":
@@ -219,12 +221,16 @@ def main():
                 y = max(0, min(1, (my - oy) / target[1]))
                 keys = pg.key.get_pressed()
                 head_x = x if desktop_play else .34 + .25 * x
-                body_x = head_x if args.synthetic and console.scene == "game" and (
-                    console.game.key == "dodge") else .34
-                raising = args.synthetic and keys[pg.K_SPACE]
-                people = [person(body_x, .64, (.34, .20) if raising else (x, y),
-                                 pg.mouse.get_pressed()[0],
-                                 head=(head_x, .61 if keys[pg.K_DOWN] else .44))]
+                move_body = console.scene == "game" and console.game.key == "goal"
+                body_x = head_x if move_body else .34
+                raising = args.synthetic and console.scene == "lobby" and keys[pg.K_SPACE]
+                hand = (.34, .20) if raising else (x, y)
+                if runner_active:
+                    hand = (x, .57)
+                    if console.round.runner.hand_guide is not None:
+                        hand = (x, .76 if keys[pg.K_DOWN] else .42 if keys[pg.K_SPACE] else .57)
+                people = [person(body_x, .64, hand, pg.mouse.get_pressed()[0],
+                                 head=(head_x, .44))]
                 if args.synthetic and keys[pg.K_p]:
                     people[0] = person(.34, .64, (.39, .20), second=(.28, .20))
                 if duo:

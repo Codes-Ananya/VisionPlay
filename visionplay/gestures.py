@@ -10,6 +10,8 @@ class Action:
     player: int
     point: Point = (0, 0)
     amount: float = 0
+    end: Point | None = None
+    body_part: str = ""
 
 
 class Navigation:
@@ -129,38 +131,104 @@ class Navigation:
         return actions
 
 
+BODY_SEGMENTS = (
+    (0, 7, "Head"), (0, 8, "Head"), (0, 11, "Neck"), (0, 12, "Neck"),
+    (11, 13, "Arm"), (13, 15, "Forearm"),
+    (12, 14, "Arm"), (14, 16, "Forearm"),
+    (15, 17, "Hand"), (15, 19, "Hand"), (15, 21, "Hand"),
+    (16, 18, "Hand"), (16, 20, "Hand"), (16, 22, "Hand"),
+    (11, 23, "Torso"), (12, 24, "Torso"), (23, 24, "Hip"),
+    (23, 25, "Leg"), (25, 27, "Leg"), (27, 29, "Foot"), (29, 31, "Foot"),
+    (24, 26, "Leg"), (26, 28, "Leg"), (28, 30, "Foot"), (30, 32, "Foot"),
+)
+BODY_PARTS = (
+    ("Head",) * 11 + ("Shoulder",) * 2 + ("Elbow",) * 2 + ("Hand",) * 8
+    + ("Hip",) * 2 + ("Knee",) * 2 + ("Ankle",) * 2 + ("Foot",) * 4
+)
+
+
+@dataclass(frozen=True)
+class RunnerHandGuide:
+    raised: float
+    neutral: float
+    lowered: float
+    hands: tuple[tuple[str, float], ...]
+    control_side: str | None
+    command: str | None
+
+
+def runner_hand_guide(player, previous):
+    hands = {hand.side: hand.palm[1] for hand in player.hands if 0 <= hand.palm[1] <= 1}
+    if previous is None and not hands:
+        return None
+    shoulder = (player.shoulders[0][1] + player.shoulders[1][1]) / 2
+    torso_span = max(.06, player.center[1] - shoulder)
+    chest = shoulder + torso_span * .5
+    side = previous.control_side if previous else min(
+        hands, key=lambda key: (abs(hands[key] - chest), key != "right"))
+    neutral = previous.neutral if previous else hands[side]
+    raised = previous.raised if previous else max(0, neutral - torso_span * .7)
+    lowered = previous.lowered if previous else min(1, neutral + torso_span * .7)
+    if side not in hands:
+        side = min(hands, key=lambda key: (abs(hands[key] - neutral), key != "right"),
+                   default=None)
+    command = None
+    if side is not None:
+        y = hands[side]
+        was_raised = previous and previous.control_side == side and previous.command == "JUMP"
+        if y < raised or (was_raised and y < neutral):
+            command = "JUMP"
+        elif y > lowered:
+            command = "CROUCH"
+    return RunnerHandGuide(raised, neutral, lowered, tuple(hands.items()), side, command)
+
+
 class Gameplay:
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.closed = set()
         self.pause_since = None
+        self.pause_ready = False
 
     def update(self, snapshot, participants, enabled):
-        actions, closed = [], set()
+        actions = []
         overhead = False
         for p in snapshot.players:
             if p.ident not in participants:
                 continue
-            actions.append(Action("BODY", p.ident, p.center))
-            actions.append(Action("HEAD", p.ident, p.head))
+            if "BODY" in enabled:
+                left, right = p.shoulders
+                midpoint = ((left[0] + right[0]) / 2, (left[1] + right[1]) / 2)
+                actions.append(Action("BODY", p.ident, p.center, end=midpoint, body_part="Torso"))
+                actions.append(Action("BODY", p.ident, left, end=right, body_part="Shoulder"))
+                if not p.body:
+                    actions.append(Action("BODY", p.ident, p.head, body_part="Head"))
+                for point, part in zip(p.body, BODY_PARTS):
+                    if point is not None:
+                        actions.append(Action("BODY", p.ident, point, body_part=part))
+                for start, end, part in BODY_SEGMENTS:
+                    if end >= len(p.body):
+                        continue
+                    a, b = p.body[start], p.body[end]
+                    if a is not None and b is not None:
+                        actions.append(Action("BODY", p.ident, a, end=b, body_part=part))
             overhead |= len(p.hands) == 2 and all(h.index[1] < p.head[1] - .04 for h in p.hands)
             for hand in p.hands:
-                actions.append(Action("TOUCH", p.ident, hand.index))
-                key = p.ident, hand.side
-                if dist(hand.index, hand.thumb) < .026:
-                    closed.add(key)
-                elif key in self.closed:
-                    actions.append(Action("CAST", p.ident, hand.index))
-        self.closed = closed
-        if overhead:
+                if "BODY" in enabled:
+                    for start, end in ((hand.index, hand.palm), (hand.palm, hand.wrist),
+                                       (hand.thumb, hand.palm)):
+                        actions.append(Action("TOUCH", p.ident, start, end=end, body_part="Hand"))
+                else:
+                    actions.append(Action("TOUCH", p.ident, hand.index))
+        if overhead and self.pause_ready:
             if self.pause_since is None:
                 self.pause_since = snapshot.time
             if snapshot.time - self.pause_since >= 1:
                 return [Action("PAUSE", 0)]
-        else:
+        elif not overhead:
             self.pause_since = None
+            self.pause_ready = True
         return [a for a in actions if a.name in enabled]
 
 
