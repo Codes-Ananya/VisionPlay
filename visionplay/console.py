@@ -1,7 +1,7 @@
 """The console state machine is shared by live play and the replay harness."""
 import sqlite3
 from dataclasses import dataclass, replace
-from math import dist
+from math import ceil, dist
 from uuid import uuid4
 
 from .calibration import AutoCalibration
@@ -34,6 +34,8 @@ def shoulder_span(player):
 
 
 class Console:
+    RUNNER_RESTART_SECONDS = 3
+
     def __init__(self, store, seed=7, duration=None):
         self.store, self.seed, self.duration_override = store, seed, duration
         self.context = InputContext()
@@ -55,6 +57,7 @@ class Console:
         self.corners = []
         self.auto_calibration = None
         self.events = []
+        self.results_elapsed = 0
         self.load_preferences()
 
     def load_preferences(self):
@@ -80,6 +83,7 @@ class Console:
         if scene != "auto_calibration":
             self.auto_calibration = None
         self.scene = scene
+        self.results_elapsed = 0
         self.events.append(scene)
         self.context.switch("gameplay" if scene == "game" else "navigation")
         self.hover, self.cursor = None, None
@@ -154,7 +158,11 @@ class Console:
         if self.scene == "pause":
             return row([("resume", "Resume"), ("retry", "Restart"), ("home", "Home")], .66)
         if self.scene == "results":
-            return row([("retry", "Rematch" if self.count == 2 else "Play again"),
+            title = "Rematch" if self.count == 2 else "Play again"
+            if self.round.runner is not None:
+                seconds = ceil(self.RUNNER_RESTART_SECONDS - self.results_elapsed)
+                title = f"Play again · {seconds}"
+            return row([("retry", title),
                         ("home", "Home")], .76)
         if self.scene == "game":
             return []
@@ -173,6 +181,8 @@ class Console:
     def dispatch(self, key):
         if key in {"prev", "next"}:
             self.index = (self.index + (1 if key == "next" else -1)) % len(GAMES)
+        elif key == "retry" and self.scene == "results" and self.round.runner is not None:
+            self.start_round(self.round.participants, runner_retry=True)
         elif key in {"solo", "duo", "retry"}:
             if key != "retry":
                 self.count = 2 if key == "duo" else 1
@@ -242,16 +252,19 @@ class Console:
                 self.store.put(self.profile, key, value)
                 self.context.navigation.reset()
 
-    def start_round(self, joined):
+    def start_round(self, joined, *, runner_retry=False):
         self.round = Round(self.game, joined[:self.count],
                            self.duration_override or self.duration,
                            self.difficulty, self.seed)
-        self.round_tracks = {player: player for player in self.round.participants}
-        self.round_centers = {}
-        self.bystanders = set()
-        if self.snapshot is not None:
-            self.round_centers = {p.ident: p.center for p in self.snapshot.players
-                                  if p.ident in self.round_tracks}
+        if runner_retry:
+            self.round.countdown = 0
+        else:
+            self.round_tracks = {player: player for player in self.round.participants}
+            self.round_centers = {}
+            self.bystanders = set()
+            if self.snapshot is not None:
+                self.round_centers = {p.ident: p.center for p in self.snapshot.players
+                                      if p.ident in self.round_tracks}
         self.session = uuid4().hex
         self.go("game")
 
@@ -293,6 +306,11 @@ class Console:
             self.message = f"Local storage error · {exc}"
 
     def _update(self, snap, dt):
+        if self.scene == "results" and self.round.runner is not None:
+            self.results_elapsed += dt
+            if self.results_elapsed >= self.RUNNER_RESTART_SECONDS - 1e-9:
+                self.dispatch("retry")
+                return
         if self.scene == "auto_calibration" and self.auto_calibration.bounds is None:
             self.auto_calibration.update(snap)
             return
@@ -309,7 +327,8 @@ class Console:
             runner = self.round.runner
             if runner is not None and self.round.countdown == 0:
                 player = next(p for p in snap.players if p.ident in self.round.active)
-                runner.hand_guide = runner_hand_guide(player, runner.hand_guide)
+                runner.hand_guide = runner_hand_guide(
+                    player, runner.hand_guide, runner.finished_gesture, now=snap.time)
                 if runner.hand_guide is None:
                     return
                 if runner.hand_guide.command:

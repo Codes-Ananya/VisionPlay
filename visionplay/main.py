@@ -196,15 +196,20 @@ def main():
                     console.context.navigation.reset()
                     console.context.gameplay.reset()
                 camera_settings = settings
-                camera.runner_mode = runner_active and not desktop_play
+                runner_results = console.scene == "results" and console.round.runner is not None
+                camera.runner_mode = (runner_active or runner_results) and not desktop_play
                 frame = camera.latest
                 status = camera.status
                 if frame is not None and now - frame[0] <= .4:
                     if not desktop_play and last_stamp != frame[0]:
                         snap = tracker.update(frame[0], frame[2], smooth_hands=not runner_active)
                         last_stamp = frame[0]
-                    latency = round(max(0, now - frame[0]) * 20) * 50
-                    status += f" · {latency} ms · {'Fast input' if camera.runner_mode else settings[0]}"
+                    latency = round(max(0, monotonic() - frame[0]) * 1000)
+                    mode = settings[0]
+                    if camera.runner_mode:
+                        capture_fps = getattr(camera, "capture_fps", None)
+                        mode = f"Cam {capture_fps:.0f} fps" if capture_fps else "Fast input"
+                    status += f" · {latency} ms · {mode}"
                     if console.adaptive and settings[0] != "Low" and frame[3] > .075:
                         slow_since = now if slow_since is None else slow_since
                         if now - slow_since > 5 and console.scene != "game":

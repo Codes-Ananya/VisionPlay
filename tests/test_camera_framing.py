@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from visionplay.camera import fit_frame, observations
+from visionplay.camera import fit_frame, observations, request_live_capture_rate
 from visionplay.tracking import Tracker
 
 
@@ -21,6 +21,20 @@ def test_camera_framing_preserves_edges_and_aspect_ratio():
     assert fitted[-1, 480, 0] == 220
     assert (fitted[:, :120] == (20, 15, 12)).all()
     assert (fitted[:, 840:] == (20, 15, 12)).all()
+
+
+def test_camera_keeps_faster_native_mode_if_rate_request_would_slow_it_down():
+    requests = []
+    rates = iter((30, 15))
+
+    def set_property(prop, value):
+        requests.append((prop, value))
+        return True
+
+    cv = SimpleNamespace(CAP_PROP_BUFFERSIZE=1, CAP_PROP_FPS=2)
+    capture = SimpleNamespace(set=set_property, get=lambda prop: next(rates))
+    assert request_live_capture_rate(cv, capture)
+    assert requests == [(1, 1), (2, 60), (2, 30)]
 
 
 @pytest.mark.parametrize("hand_positions", [(), (.3, .7)])

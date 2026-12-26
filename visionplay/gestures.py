@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import dist, isfinite
 
 from .tracking import Point
@@ -153,34 +153,56 @@ class RunnerHandGuide:
     neutral: float
     lowered: float
     hands: tuple[tuple[str, float], ...]
-    control_side: str | None
+    control_side: str
     command: str | None
+    armed: bool = True
+    last_move: str | None = None
+    neutral_since: float | None = None
 
 
-def runner_hand_guide(player, previous):
+def runner_hand_guide(player, previous, finished=None, *, now=0):
     hands = {hand.side: hand.palm[1] for hand in player.hands if 0 <= hand.palm[1] <= 1}
-    if previous is None and not hands:
-        return None
-    shoulder = (player.shoulders[0][1] + player.shoulders[1][1]) / 2
-    torso_span = max(.06, player.center[1] - shoulder)
-    chest = shoulder + torso_span * .5
-    side = previous.control_side if previous else min(
-        hands, key=lambda key: (abs(hands[key] - chest), key != "right"))
-    neutral = previous.neutral if previous else hands[side]
-    raised = previous.raised if previous else max(0, neutral - torso_span * .7)
-    lowered = previous.lowered if previous else min(1, neutral + torso_span * .7)
-    if side not in hands:
-        side = min(hands, key=lambda key: (abs(hands[key] - neutral), key != "right"),
-                   default=None)
-    command = None
-    if side is not None:
-        y = hands[side]
-        was_raised = previous and previous.control_side == side and previous.command == "JUMP"
-        if y < raised or (was_raised and y < neutral):
+    visible = tuple(hands.items())
+    if previous is None:
+        if not hands:
+            return None
+        shoulder = (player.shoulders[0][1] + player.shoulders[1][1]) / 2
+        torso_span = max(.06, player.center[1] - shoulder)
+        chest = shoulder + torso_span * .5
+        side = min(hands, key=lambda key: (abs(hands[key] - chest), key != "right"))
+        neutral = hands[side]
+        travel = max(.018, min(.038, torso_span * .30))
+        return RunnerHandGuide(max(0, neutral - travel), neutral, min(1, neutral + travel),
+                               visible, side, None)
+
+    y = hands.get(previous.control_side)
+    if y is None:
+        return replace(previous, hands=visible, command=None, armed=False, neutral_since=None)
+
+    neutral = previous.neutral
+    deadzone_top = (previous.raised + neutral) / 2
+    deadzone_bottom = (previous.lowered + neutral) / 2
+    if deadzone_top <= y <= deadzone_bottom:
+        since = now if previous.neutral_since is None else previous.neutral_since
+        last_move = None if now - since >= .10 else previous.last_move
+        return replace(previous, hands=visible, command=None, armed=True,
+                       last_move=last_move, neutral_since=since)
+
+    command = previous.command
+    if previous.armed:
+        if y < previous.raised:
             command = "JUMP"
-        elif y > lowered:
+        elif y > previous.lowered:
             command = "CROUCH"
-    return RunnerHandGuide(raised, neutral, lowered, tuple(hands.items()), side, command)
+        if command and previous.last_move and command != previous.last_move:
+            return replace(previous, hands=visible, command=None, armed=False,
+                           neutral_since=None)
+    elif (command == finished or (command == "JUMP" and y > neutral)
+          or (command == "CROUCH" and y < neutral)):
+        command = None
+    return replace(previous, hands=visible, command=command,
+                   armed=previous.armed and command is None,
+                   last_move=command or previous.last_move, neutral_since=None)
 
 
 class Gameplay:

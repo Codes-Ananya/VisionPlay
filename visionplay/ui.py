@@ -215,7 +215,18 @@ class View:
             elif scene == "settings":
                 primary = control.key == "playground"
             color = MINT if primary else (43, 60, 78) if highlighted else PANEL
+            runner_timer = scene == "results" and c.round.runner is not None and control.key == "retry"
+            if runner_timer:
+                color = PANEL
+                primary = False
             self.rect(control.box, color, radius=12)
+            if runner_timer:
+                x, y, w, h = control.box
+                progress = c.results_elapsed / c.RUNNER_RESTART_SECONDS
+                clip = self.canvas.get_clip()
+                self.canvas.set_clip(pg.Rect(x * W, y * H, w * W * progress, h * H))
+                self.rect(control.box, (38, 113, 100), radius=12)
+                self.canvas.set_clip(clip)
             if highlighted:
                 self.rect(control.box, INK if primary else MINT, radius=12, border=3)
             elif not primary:
@@ -238,7 +249,7 @@ class View:
                 x, y = point
                 pg.draw.arc(self.canvas, INK, (x - 20, y - 20, 40, 40), 0, progress * 2 * pi, 4)
         if runner_active:
-            hint = ("Space to jump · Hold Down to crouch · P to pause" if simulation or desktop_play
+            hint = ("Space to jump · Down to crouch · P to pause" if simulation or desktop_play
                     else "Raise your hand to jump · Return to your middle line · Lower it to crouch")
             self.text(hint, W // 2, 691, 16, INK, True)
         elif simulation:
@@ -541,7 +552,13 @@ class View:
         panel = pg.Rect(40, 143, 191, 164)
         pg.draw.rect(self.canvas, DARK, panel, border_radius=12)
         pg.draw.rect(self.canvas, EDGE, panel, width=1, border_radius=12)
-        self.text("Hand height", 54, 151, 17, bold=True)
+        title = "Hand height"
+        if guide is not None and visible:
+            if not any(side == guide.control_side for side, _ in guide.hands):
+                title = f"Show {guide.control_side} hand"
+            elif not guide.armed and guide.command is None:
+                title = "Return to middle"
+        self.text(title, 54, 151, 17, bold=True)
         for y, label in ((191, "Jump"), (224, "Middle"), (257, "Crouch")):
             color = MINT if label == "Middle" else EDGE
             pg.draw.line(self.canvas, color, (126, y), (217, y), 2)

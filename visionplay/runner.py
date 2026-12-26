@@ -20,12 +20,19 @@ class Runner:
     X = .20
     GROUND = .81
     HALF_WIDTH = .025
+    JUMP_SPEED = 1.20
+    GRAVITY = 3.8
+    CROUCH_SECONDS = .60
 
     def __init__(self, difficulty, random):
         self.difficulty = difficulty
         self.random = random
         self.height = self.velocity = self.distance = 0.0
-        self.crouching = self.pointing = False
+        self.crouching = self.jump_held = False
+        self.crouch_held = False
+        self.crouch_remaining = 0.0
+        self.finished_gesture = None
+        self.jump_buffer = 0.0
         self.hand_guide: RunnerHandGuide | None = None
         self.obstacles = []
         self.next_spawn = .20
@@ -40,15 +47,31 @@ class Runner:
         return .065 if self.crouching else .15
 
     def update(self, elapsed, dt, actions):
-        pointing = "JUMP" in actions
-        fist = "CROUCH" in actions
-        if pointing and not self.pointing and not fist and self.height == 0:
-            self.velocity = 1.06
-        self.pointing = pointing
+        self.finished_gesture = None
+        jump = "JUMP" in actions
+        crouch = "CROUCH" in actions
+        if jump and not self.jump_held:
+            self.jump_buffer = .12
+        self.jump_held = jump
+        if crouch:
+            self.jump_buffer = 0
+        if self.jump_buffer > 0 and self.height == 0:
+            self.velocity = self.JUMP_SPEED
+            self.jump_buffer = 0
+        self.jump_buffer = max(0, self.jump_buffer - dt)
         if self.height > 0 or self.velocity > 0:
-            self.height = max(0, self.height + self.velocity * dt - 1.5 * dt * dt)
-            self.velocity = self.velocity - 3 * dt if self.height > 0 else 0
-        self.crouching = fist and self.height == 0
+            self.height = max(0, self.height + self.velocity * dt - .5 * self.GRAVITY * dt * dt)
+            self.velocity = self.velocity - self.GRAVITY * dt if self.height > 0 else 0
+            if self.height == 0:
+                self.finished_gesture = "JUMP"
+        if crouch and not self.crouch_held:
+            self.crouch_remaining = self.CROUCH_SECONDS
+        self.crouch_held = crouch
+        self.crouching = crouch and self.crouch_remaining > 0
+        if self.crouching:
+            self.crouch_remaining = max(0, self.crouch_remaining - dt)
+            if self.crouch_remaining == 0:
+                self.finished_gesture = "CROUCH"
 
         self.speed = self.speed_at(elapsed)
         self.distance += self.speed * dt

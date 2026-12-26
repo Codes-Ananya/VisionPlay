@@ -4,17 +4,33 @@ from concurrent.futures import ThreadPoolExecutor
 from math import dist, hypot
 from pathlib import Path
 from sys import platform
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 from time import monotonic
 
 from .tracking import Hand, Person
 
 PRESETS = {"Low": (640, 360, 12), "Balanced": (800, 450, 18), "High": (1280, 720, 24)}
+RUNNER_FRAME_SIZE = (576, 324)
+
+
+def request_live_capture_rate(cv2, capture):
+    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    current = capture.get(cv2.CAP_PROP_FPS)
+    if 59 <= current:
+        return False
+    if capture.set(cv2.CAP_PROP_FPS, 60):
+        negotiated = capture.get(cv2.CAP_PROP_FPS)
+        if 0 < negotiated < current:
+            capture.set(cv2.CAP_PROP_FPS, current)
+        return True
+    return current < 29 and capture.set(cv2.CAP_PROP_FPS, 30)
 
 
 def fit_frame(cv2, frame, width, height):
     """Preserve the full camera view on the same canvas used for tracking."""
     source_height, source_width = frame.shape[:2]
+    if (source_width, source_height) == (width, height):
+        return frame
     factor = min(width / source_width, height / source_height)
     fitted = max(1, round(source_width * factor)), max(1, round(source_height * factor))
     interpolation = cv2.INTER_AREA if factor < 1 else cv2.INTER_LINEAR
@@ -33,6 +49,7 @@ class Camera:
         self.latest = None
         self.settings = quality, mirror
         self.runner_mode = False
+        self.live_frames = None
         self.stop = Event()
         self.worker = Thread(target=self.run, args=(source, Path(models)),
                              daemon=True)
@@ -41,6 +58,11 @@ class Camera:
     def close(self):
         self.stop.set()
         self.worker.join(timeout=3)
+
+    @property
+    def capture_fps(self):
+        stream = self.live_frames
+        return stream.fps if stream is not None else None
 
     def run(self, source, models):
         try:
@@ -83,20 +105,13 @@ class Camera:
             for candidate, backend in attempts:
                 if self.stop.is_set():
                     return
-                capture = cv2.VideoCapture(candidate, backend)
-                try:
-                    if capture.isOpened():
-                        if not recorded:
-                            capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                        received = self.read_frames(cv2, mp, capture, poses, hands,
-                                                    runner_hands, recorded)
-                        if recorded:
-                            return
-                        if received:
-                            preferred = candidate, backend
-                            break
-                finally:
-                    capture.release()
+                received = self.open_source(cv2, mp, candidate, backend, poses, hands,
+                                            runner_hands, recorded)
+                if received:
+                    if recorded:
+                        return
+                    preferred = candidate, backend
+                    break
                 if recorded:
                     self.status = "Camera or video unavailable"
                     return
@@ -106,28 +121,55 @@ class Camera:
                 return
             self.stop.wait(2)
 
+    def open_source(self, cv2, mp, candidate, backend, poses, hands, runner_hands, recorded):
+        for tune in (True, False):
+            capture = cv2.VideoCapture(candidate, backend)
+            try:
+                if not capture.isOpened():
+                    return False
+                tuned = tune and not recorded and request_live_capture_rate(cv2, capture)
+                received = self.read_frames(cv2, mp, capture, poses, hands,
+                                            runner_hands, recorded)
+                if received or not tuned or self.stop.is_set():
+                    return received
+            finally:
+                capture.release()
+        return False
+
     def read_frames(self, cv2, mp, capture, poses, hands, runner_hands, recorded):
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="runner-pose") as executor:
-            return self.process_frames(cv2, mp, capture, PoseStream(poses, executor),
-                                       hands, runner_hands, recorded)
+            pose_stream = PoseStream(poses, executor)
+            if recorded:
+                def read():
+                    ok, frame = capture.read()
+                    return ok, frame, monotonic()
 
-    def process_frames(self, cv2, mp, capture, pose_stream, hands, runner_hands, recorded):
-        video_rate = capture.get(cv2.CAP_PROP_FPS) if recorded else None
+                return self.process_frames(cv2, mp, read, pose_stream, hands, runner_hands,
+                                           recorded, capture.get(cv2.CAP_PROP_FPS))
+            try:
+                with LiveFrames(capture, self.stop) as stream:
+                    self.live_frames = stream
+                    return self.process_frames(cv2, mp, stream.read, pose_stream, hands,
+                                               runner_hands, recorded)
+            finally:
+                self.live_frames = None
+
+    def process_frames(self, cv2, mp, read, pose_stream, hands, runner_hands, recorded,
+                       video_rate=None):
         received = False
         while not self.stop.is_set():
             started = monotonic()
-            ok, frame = capture.read()
+            ok, frame, captured = read()
             if not ok:
                 self.latest = None
                 self.status = "Video ended" if recorded else "Camera disconnected"
                 break
             received = True
-            captured = monotonic()
             quality, mirror = self.settings
             width, height, rate = PRESETS[quality]
             fast = self.runner_mode and not recorded
             if fast:
-                width, height, rate = 640, 360, 60
+                width, height = RUNNER_FRAME_SIZE
             resized = fit_frame(cv2, frame, width, height)
             if mirror:
                 resized = cv2.flip(resized, 1)
@@ -142,8 +184,60 @@ class Camera:
             elapsed = monotonic() - captured
             self.latest = captured, rgb, people, elapsed
             self.status = "Video replay" if recorded else "Camera connected"
-            self.stop.wait(max(0, 1 / max(1, video_rate or rate) - (monotonic() - started)))
+            if not fast:
+                self.stop.wait(max(0, 1 / max(1, video_rate or rate) - (monotonic() - started)))
         return received
+
+
+class LiveFrames:
+    """Drain the camera continuously and retain only its most recent frame."""
+
+    def __init__(self, capture, stop):
+        self.capture, self.stop = capture, stop
+        self.changed = Condition()
+        self.closed = Event()
+        self.latest = None
+        self.fps = None
+        self.worker = Thread(target=self.capture_frames, name="visionplay-capture", daemon=True)
+
+    def __enter__(self):
+        self.worker.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.closed.set()
+        self.worker.join()
+
+    def capture_frames(self):
+        previous = None
+        frame_interval = None
+        try:
+            while not self.closed.is_set() and not self.stop.is_set():
+                ok, frame = self.capture.read()
+                captured = monotonic()
+                if ok and previous is not None and captured > previous:
+                    interval = captured - previous
+                    frame_interval = (interval if frame_interval is None
+                                      else .9 * frame_interval + .1 * interval)
+                    self.fps = 1 / frame_interval
+                previous = captured
+                with self.changed:
+                    if ok:
+                        self.latest = ok, frame, captured
+                    else:
+                        break
+                    self.changed.notify()
+        finally:
+            with self.changed:
+                self.closed.set()
+                self.changed.notify_all()
+
+    def read(self):
+        with self.changed:
+            while self.latest is None and not self.closed.is_set() and not self.stop.is_set():
+                self.changed.wait(.05)
+            frame, self.latest = self.latest, None
+            return frame if frame is not None else (False, None, monotonic())
 
 
 class PoseStream:
@@ -213,15 +307,19 @@ def observations(poses, hands, *, fast=False):
                        (len(people) - 1, "right", xy(landmarks[16]), landmarks[16].visibility)))
     wrist_confidence = .35 if fast else .45
     max_distance = .27 if fast else .17
+    solo_fallback = fast and len(people) == 1 and people[0].confidence >= .55
     candidates = sorted(
-        (dist(xy(points[0]), wrist), i, j)
+        (visibility < wrist_confidence, dist(xy(points[0]), wrist), i, j)
         for i, points in enumerate(hands.hand_landmarks)
-        for j, (_, _, wrist, visibility) in enumerate(wrists) if visibility >= wrist_confidence
+        for j, (_, _, wrist, visibility) in enumerate(wrists)
+        if visibility >= wrist_confidence or solo_fallback
     )
     owned = [[] for _ in people]
     used_hands, used_wrists = set(), set()
-    for distance, i, j in candidates:
-        if distance >= max_distance or i in used_hands or j in used_wrists:
+    for low_confidence, distance, i, j in candidates:
+        if distance >= (.34 if low_confidence else max_distance):
+            continue
+        if i in used_hands or j in used_wrists:
             continue
         owner, side, _, _ = wrists[j]
         landmarks = hands.hand_landmarks[i]
