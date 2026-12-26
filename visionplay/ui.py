@@ -5,6 +5,8 @@ from math import cos, pi, sin
 from textwrap import wrap
 
 import pygame as pg
+from .pulse_view import CAMERA_BOX, PulseView
+from .games import GAMES
 
 from .console import CALIBRATION
 
@@ -66,6 +68,7 @@ def runner_sky():
 
 class View:
     def __init__(self):
+        self.pulse_view = None
         self.canvas = pg.Surface((W, H))
         self.fonts = {}
         self.preview = None
@@ -144,13 +147,19 @@ class View:
 
     def draw(self, c, frame, status, fps, simulation, desktop_focus=None, desktop_play=False):
         scene = c.scene
+        pulse_selected = c.game.key == "pulse"
+        pulse_active = pulse_selected and scene == "game"
+        if pulse_selected and self.pulse_view is None:
+            self.pulse_view = PulseView()
         runner_active = scene == "game" and c.round.runner is not None
-        full_preview = not runner_active and scene in {
+        full_preview = not (runner_active or pulse_active) and scene in {
             "game", "pause", "calibration", "playground", "lobby", "welcome",
         }
         preview_size = {
             "home": (250, 141), "auto_calibration": (640, 360),
         }.get(scene, (W, H) if full_preview else None)
+        if pulse_active:
+            preview_size = CAMERA_BOX[2:]
         self.canvas.fill(DARK)
         if frame is None:
             self.preview = self.stamp = None
@@ -178,8 +187,16 @@ class View:
             input_status = "Hand ready" if any(p.hands for p in players) else "Show a hand"
         else:
             input_status = "Mouse / keyboard ready"
+        if self.pulse_view is not None:
+            self.pulse_view.audio(c)
         self.draw_header(status, fps, input_status)
-        if scene == "auto_calibration":
+        if pulse_selected and scene == "game":
+            self.pulse_view.draw(self, c, self.preview)
+        elif pulse_selected and scene == "lobby":
+            self.pulse_view.lobby(self, c)
+        elif pulse_selected and scene in {"results", "fitness_history", "fitness_clear"}:
+            self.pulse_view.dashboard(self, c)
+        elif scene == "auto_calibration":
             self.draw_auto_calibration(c.auto_calibration, simulation)
         elif scene == "game":
             self.draw_game(c, camera_input=not simulation and not desktop_play)
@@ -202,7 +219,7 @@ class View:
             self.text(game.description, 550, 319, 19, MUTED)
             self.text(("1–2 players" if len(game.players) == 2 else "1 player") + "   ·   " +
                       ["Easy", "Normal", "Hard"][c.difficulty - 1], 550, 370, 21, game.color)
-            for i in range(5):
+            for i in range(len(GAMES)):
                 pg.draw.circle(self.canvas, MINT if i == c.index else MUTED,
                                (601 + i * 19, 480), 4)
         else:
@@ -258,7 +275,7 @@ class View:
         elif desktop_play and scene == "game":
             self.text("Move the mouse to reach · P to pause",
                       W // 2, 691, 14, MUTED, True)
-        elif scene == "lobby" and c.count == 1:
+        elif scene == "lobby" and c.count == 1 and not pulse_selected:
             self.text("Press Space to join with mouse and keyboard", W // 2, 609, 19, MUTED, True)
         return self.canvas
 

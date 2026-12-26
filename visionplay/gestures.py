@@ -213,7 +213,7 @@ class Gameplay:
         self.pause_since = None
         self.pause_ready = False
 
-    def update(self, snapshot, participants, enabled):
+    def update(self, snapshot, participants, enabled, *, pose_pause=False):
         actions = []
         overhead = False
         for p in snapshot.players:
@@ -236,6 +236,9 @@ class Gameplay:
                     if a is not None and b is not None:
                         actions.append(Action("BODY", p.ident, a, end=b, body_part=part))
             overhead |= len(p.hands) == 2 and all(h.index[1] < p.head[1] - .04 for h in p.hands)
+            if pose_pause and len(p.body) > 16:
+                overhead |= all(p.body[i] is not None and p.body[i][1] < p.head[1] - .04
+                                for i in (15, 16))
             for hand in p.hands:
                 if "BODY" in enabled:
                     for start, end in ((hand.index, hand.palm), (hand.palm, hand.wrist),

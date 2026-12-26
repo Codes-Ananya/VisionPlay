@@ -4,6 +4,7 @@ from math import dist, hypot, sin
 from random import Random
 
 from .runner import Runner
+from .pulse import Pulse
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,8 @@ GAMES = (
              frozenset({"TOUCH", "BODY"}), (1, 2), (145, 228, 146)),
     GameType("runner", "Dune Dash", "Raise one hand to jump. Lower it toward your waist to crouch.",
              frozenset({"JUMP", "CROUCH"}), (1,), (255, 185, 96)),
+    GameType("pulse", "Pulse Rush", "Reach, duck, and move to the beat.",
+             frozenset(), (1,), (89, 234, 255)),
 )
 
 
@@ -69,6 +72,7 @@ class Round:
         self.hits = dict.fromkeys(participants, 0)
         self.items, self.effects = [], []
         self.runner = Runner(difficulty, self.random) if game.key == "runner" else None
+        self.pulse = Pulse(duration) if game.key == "pulse" else None
         self.countdown = 3
         self.next_spawn = 0
         self.turn = 0

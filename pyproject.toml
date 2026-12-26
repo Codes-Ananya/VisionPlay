@@ -14,5 +14,8 @@ vision = ["mediapipe==0.10.32", "opencv-contrib-python==5.1.0.95"]
 [tool.setuptools.packages.find]
 include = ["visionplay*"]
 
+[tool.setuptools.package-data]
+visionplay = ["assets/*.wav"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]

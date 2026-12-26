@@ -49,6 +49,7 @@ class Camera:
         self.latest = None
         self.settings = quality, mirror
         self.runner_mode = False
+        self.pulse_mode = False
         self.live_frames = None
         self.stop = Event()
         self.worker = Thread(target=self.run, args=(source, Path(models)),
@@ -157,6 +158,9 @@ class Camera:
     def process_frames(self, cv2, mp, read, pose_stream, hands, runner_hands, recorded,
                        video_rate=None):
         received = False
+        pulse_hands = None
+        pulse_hand_stamp = float("-inf")
+        pulse_hand_format = None
         while not self.stop.is_set():
             started = monotonic()
             ok, frame, captured = read()
@@ -168,8 +172,11 @@ class Camera:
             quality, mirror = self.settings
             width, height, rate = PRESETS[quality]
             fast = self.runner_mode and not recorded
+            fitness = getattr(self, "pulse_mode", False) and not recorded
             if fast:
                 width, height = RUNNER_FRAME_SIZE
+            elif fitness:
+                width, height = 640, 360
             resized = fit_frame(cv2, frame, width, height)
             if mirror:
                 resized = cv2.flip(resized, 1)
@@ -178,13 +185,21 @@ class Camera:
             stamp = int(captured * 1000)
             pose_format = width, height, mirror
             pose_stream.request(image, stamp, captured, pose_format, fast)
-            hand_model = runner_hands if fast else hands
-            hand_result = hand_model.detect_for_video(image, stamp)
+            if fitness:
+                # For Pulse Rush the wrist pose is sufficient for gameplay.
+                # Refresh optional finger detail less often than the skeleton.
+                if captured - pulse_hand_stamp >= .055 or pulse_hand_format != pose_format:
+                    pulse_hands = runner_hands.detect_for_video(image, stamp)
+                    pulse_hand_stamp, pulse_hand_format = captured, pose_format
+                hand_result = pulse_hands
+            else:
+                hand_model = runner_hands if fast else hands
+                hand_result = hand_model.detect_for_video(image, stamp)
             people = observations(pose_stream.latest(captured, pose_format), hand_result, fast=fast)
             elapsed = monotonic() - captured
             self.latest = captured, rgb, people, elapsed
             self.status = "Video replay" if recorded else "Camera connected"
-            if not fast:
+            if not fast and not fitness:
                 self.stop.wait(max(0, 1 / max(1, video_rate or rate) - (monotonic() - started)))
         return received
 

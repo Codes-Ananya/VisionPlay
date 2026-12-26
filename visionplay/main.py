@@ -145,7 +145,8 @@ def main():
     try:
         while running and console.scene != "quit":
             runner_active = console.scene == "game" and console.game.key == "runner"
-            dt = min(clock.tick(60 if runner_active else 30) / 1000, .12)
+            pulse_active = console.scene == "game" and console.game.key == "pulse"
+            dt = min(clock.tick(60 if runner_active or pulse_active else 30) / 1000, .12)
             now = monotonic()
             if args.max_seconds is not None and now - started >= args.max_seconds:
                 break
@@ -164,7 +165,7 @@ def main():
                         duo = not duo
                 else:
                     scene = console.scene
-                    if (scene == "lobby" and console.count == 1
+                    if (scene == "lobby" and console.count == 1 and console.game.key != "pulse"
                             and event.type == pg.KEYDOWN and event.key == pg.K_SPACE):
                         join_desktop = True
                     try:
@@ -198,6 +199,8 @@ def main():
                 camera_settings = settings
                 runner_results = console.scene == "results" and console.round.runner is not None
                 camera.runner_mode = (runner_active or runner_results) and not desktop_play
+                camera.pulse_mode = pulse_active or (
+                    console.scene == "lobby" and console.game.key == "pulse")
                 frame = camera.latest
                 status = camera.status
                 if frame is not None and now - frame[0] <= .4:
@@ -206,7 +209,7 @@ def main():
                         last_stamp = frame[0]
                     latency = round(max(0, monotonic() - frame[0]) * 1000)
                     mode = settings[0]
-                    if camera.runner_mode:
+                    if camera.runner_mode or camera.pulse_mode:
                         capture_fps = getattr(camera, "capture_fps", None)
                         mode = f"Cam {capture_fps:.0f} fps" if capture_fps else "Fast input"
                     status += f" · {latency} ms · {mode}"

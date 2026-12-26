@@ -6,7 +6,7 @@ class Store:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 1:
+        if version > 2:
             self.db.close()
             raise sqlite3.DatabaseError("Database version is newer than VisionPlay")
         if version == 0:
@@ -22,6 +22,34 @@ class Store:
                 PRAGMA user_version=1;
                 COMMIT;
             """)
+        if version < 2:
+            self.db.executescript("""
+                BEGIN;
+                CREATE TABLE IF NOT EXISTS fitness_sessions(
+                    session TEXT PRIMARY KEY, profile TEXT NOT NULL,
+                    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, summary TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS fitness_profile_date
+                    ON fitness_sessions(profile, created);
+                PRAGMA user_version=2;
+                COMMIT;
+            """)
+
+    def save_fitness(self, session, profile, summary, scores):
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO fitness_sessions(session, profile, summary) VALUES (?, ?, ?)",
+                (session, profile, json.dumps(summary)))
+            self.save_round(session, profile, "pulse", scores)
+
+    def fitness_history(self, profile, limit=12, offset=0):
+        return [(created, json.loads(summary)) for created, summary in self.db.execute(
+            "SELECT created, summary FROM fitness_sessions WHERE profile=? "
+            "ORDER BY created DESC, rowid DESC LIMIT ? OFFSET ?", (profile, limit, offset))]
+
+    def clear_fitness(self, profile):
+        with self.db:
+            self.db.execute("DELETE FROM fitness_sessions WHERE profile=?", (profile,))
+            self.db.execute("DELETE FROM scores WHERE profile=? AND game='pulse'", (profile,))
 
     def profiles(self):
         return [r[0] for r in self.db.execute("SELECT name FROM profiles ORDER BY name")]

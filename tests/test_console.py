@@ -66,6 +66,7 @@ class Driver:
         assert c.store.best("balloon") == [("Guest", 10)]
         self.click("home")
         self.click("prev")
+        self.click("prev")
         assert c.game.key == "runner"
         self.click("solo")
         self.lobby()
